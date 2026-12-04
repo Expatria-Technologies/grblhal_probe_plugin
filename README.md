@@ -28,6 +28,19 @@ Features:
 - Set PROBE_CONNECTED with M401 and clear with M402 mcodes.
 - Enable an alternate input for toolsetter.
 
+## Toolsetter AUX input setting
+
+The tool probe AUX setting (`$458`) uses the actual AUX input number expected by
+the grblHAL `ioport_claim()` API. It does not use the compact `P` number shown
+by M66. For example, configure `$458=6` to claim Aux 6, even if the current
+compact port list reports that input as `P4`.
+
+If the configured input cannot be claimed, toolsetter probing is rejected by
+the probe initialization check before the probing move is queued. The plugin
+settings storage format is unchanged; existing numeric values remain valid AUX
+numbers, but a value previously chosen as a compact `P` number must be changed
+to the corresponding actual AUX number.
+
 In future:
 - Trigger macro .nc upon probe connection and disconnection.
 - Allow hard limits to be enabled during tool probe.
