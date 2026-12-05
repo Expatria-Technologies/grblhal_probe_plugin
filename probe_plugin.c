@@ -55,6 +55,7 @@
 
 static uint8_t n_ports;
 static char max_port[4];
+static char max_aux_port[4];
 
 typedef union {
     uint8_t value;
@@ -100,6 +101,7 @@ static probe_state_t prev_probe;
 
 static uint8_t probe_connect_port;
 static uint8_t tool_probe_port;
+static bool tool_probe_claimed;
 static bool nvs_invert_probe_pin, protection_enabled = false;
 static uint8_t nvs_hardlimits;
 static probe_connected_flags_t probe_connected;
@@ -177,9 +179,20 @@ static status_code_t mcode_validate (parser_block_t *gc_block)
 static probe_state_t probeGetState (void)
 {
     probe_state_t state = {0};
+    int32_t triggered;
 
-    state.connected = On; //tool setter is fixed and always connected.  Maybe add some error handling here?
-    state.triggered = hal.port.wait_on_input(Port_Digital, tool_probe_port, WaitMode_Immediate, 0.0f);//read the IO pin
+    if(!tool_probe_claimed)
+        return state; // Fail closed: an unclaimed toolsetter is disconnected.
+
+    state.connected = On; //tool setter is fixed and always connected.
+    triggered = hal.port.wait_on_input(Port_Digital, tool_probe_port, WaitMode_Immediate, 0.0f);
+
+    if(triggered < 0) {
+        state.connected = Off;
+        return state;
+    }
+
+    state.triggered = triggered;
 
     if(probe_protect_settings.flags.tool_pin_inv)
         state.triggered = !state.triggered;   
@@ -472,7 +485,7 @@ static const setting_group_detail_t user_groups [] = {
 
 static const setting_detail_t user_settings[] = {
     { PROBE_PLUGIN_PORT_SETTING1, Group_Probing, "Probe Connected Aux Input", NULL, Format_Int8, "#0", "0", max_port, Setting_NonCore, &probe_protect_settings.protect_port, NULL, NULL },
-    { PROBE_PLUGIN_PORT_SETTING2, Group_Probing, "Tool Probe Aux Input", NULL, Format_Int8, "#0", "0", max_port, Setting_NonCore, &probe_protect_settings.tool_port, NULL, NULL },    
+    { PROBE_PLUGIN_PORT_SETTING2, Group_Probing, "Tool Probe Aux Input", NULL, Format_Int8, "#0", "0", max_aux_port, Setting_NonCore, &probe_protect_settings.tool_port, NULL, NULL },
     { PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, Group_Probing, "Probe Protection Flags", NULL, Format_Bitfield, "Invert Tool Probe, External Connected Pin, Invert External Connected Pin, Alternate Tool Probe Pin, Invert Tool Probe Pin, Enable Motion Protection, T99 Probe Connected", NULL, NULL, Setting_NonCore, &probe_protect_settings.flags, NULL, NULL },   
 };
 
@@ -482,7 +495,7 @@ static const setting_descr_t probe_protect_settings_descr[] = {
     { PROBE_PLUGIN_PORT_SETTING1, "Aux input port number to use for probe connected control.\\n\\n"
                             "NOTE: A hard reset of the controller is required after changing this setting."
     },
-    { PROBE_PLUGIN_PORT_SETTING2, "Aux input port number to use for tool probing at G59.3.\\n\\n"
+    { PROBE_PLUGIN_PORT_SETTING2, "Aux input number (not the compact P number) to use for tool probing at G59.3. For example, Aux 6 is configured as 6.\\n\\n"
                             "NOTE: A hard reset of the controller is required after changing this setting."
     },    
     { PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, "Inversion setting for Probe signal during tool measurement.\\n"
@@ -532,11 +545,13 @@ static void plugin_settings_load (void)
     if(probe_protect_settings.protect_port >= n_ports)
         probe_protect_settings.protect_port = n_ports - 1;
 
-    if(probe_protect_settings.tool_port >= n_ports)
-        probe_protect_settings.tool_port = n_ports - 2;        
+    tool_probe_claimed = false;
+    if(probe_protect_settings.tool_port > (Input_AuxMax - Input_Aux0))
+        tool_probe_port = IOPORT_UNASSIGNED;
+    else
+        tool_probe_port = probe_protect_settings.tool_port;
 
     probe_connect_port = probe_protect_settings.protect_port;
-    tool_probe_port = probe_protect_settings.tool_port;
     nvs_hardlimits = settings.limits.flags.hard_enabled;
     nvs_invert_probe_pin = settings.probe.invert_probe_pin;
 
@@ -553,8 +568,9 @@ static void plugin_settings_load (void)
     }
 
     if(probe_protect_settings.flags.tool_pin){
-        if(ioport_claim(Port_Digital, Port_Input, &tool_probe_port, "Toolsetter G59.3")) {
-        } else
+        if(ioport_claim(Port_Digital, Port_Input, &tool_probe_port, "Toolsetter G59.3"))
+            tool_probe_claimed = true;
+        else
             task_add_immediate(warning_no_port, NULL);    
         //Not an interrupt pin.
     }
@@ -638,6 +654,7 @@ void probe_protect_init (void)
 
         // Used for setting value validation
         strcpy(max_port, uitoa(n_ports - 1));
+        strcpy(max_aux_port, uitoa(Input_AuxMax - Input_Aux0));
     }
 
     //need to add some init code to check the pin states (if enabled) and set the connected flag on or off.
