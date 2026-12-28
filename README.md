@@ -28,6 +28,20 @@ Features:
 - Set PROBE_CONNECTED with M401 and clear with M402 mcodes.
 - Enable an alternate input for toolsetter.
 
+## Features provided by the core or the driver
+
+Options that duplicate functionality already provided by the grblHAL core or the driver/board code are hidden (shown as `N/A` in the flags setting, `$459`) and forced off at startup. The check is made per capability, so on drivers without the core feature the plugin option stays available.
+
+| Plugin option | Hidden when | Use instead |
+|---|---|---|
+| Invert Tool Probe, Alternate Tool Probe Pin, Invert Tool Probe Pin, Tool Probe Aux Input (`$458`) | The driver provides a toolsetter probe (`hal.driver_cap.toolsetter`) with probe selection | Toolsetter invert and pull-up bits in `$6` and `$19`; toolsetter auto select (`$65` bit 3) or `G38.x P1` |
+| Enable Motion Protection | The probe input supports change interrupts | Core probe protection (`$65` bit 5) |
+| External Connected Pin, Invert External Connected Pin, Probe Connected Aux Input (`$457`) | The driver provides a probe disconnect input (`PROBE_DISCONNECT_ENABLE`) | Core probe disconnect input |
+
+T99 probe connected, M401/M402 and the spindle lockout while the probe is connected are not provided by the core and are always available.
+
+Note that core probe protection is armed while the core considers the probe connected (toggled with the probe connected realtime command or the probe disconnect input), not by T99 or M401/M402.
+
 ## Toolsetter AUX input setting
 
 The tool probe AUX setting (`$458`) uses the actual AUX input number expected by

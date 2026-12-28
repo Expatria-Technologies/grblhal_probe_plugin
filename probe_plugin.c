@@ -57,6 +57,23 @@ static uint8_t n_ports;
 static char max_port[4];
 static char max_aux_port[4];
 
+// Plugin features that the core or the driver/board code already provide are hidden and disabled.
+typedef union {
+    uint8_t value;
+    struct {
+        uint8_t
+        toolsetter  :1, // Core toolsetter probe with its own invert and pull-up settings ($6, $19), selected by $65 bit 3 or G38 P1.
+        protection  :1, // Core probe protection ($65 bit 5).
+        disconnect  :1, // Core probe disconnect input.
+        reserved    :5;
+    };
+} core_probe_caps_t;
+
+static core_probe_caps_t core_caps = {0};
+
+// Bitfield format string, has to reside in RAM so that unavailable elements can be flagged N/A.
+static char protection_flags_format[] = "Invert Tool Probe,External Connected Pin,Invert External Connected Pin,Alternate Tool Probe Pin,Invert Tool Probe Pin,Enable Motion Protection,T99 Probe Connected";
+
 typedef union {
     uint8_t value;
     struct {
@@ -483,10 +500,20 @@ static const setting_group_detail_t user_groups [] = {
     { Group_Root, Group_Probing, "Probe Protection"}
 };
 
+static bool is_connect_port_available (const setting_detail_t *setting, uint_fast16_t offset)
+{
+    return !core_caps.disconnect;
+}
+
+static bool is_tool_port_available (const setting_detail_t *setting, uint_fast16_t offset)
+{
+    return !core_caps.toolsetter;
+}
+
 static const setting_detail_t user_settings[] = {
-    { PROBE_PLUGIN_PORT_SETTING1, Group_Probing, "Probe Connected Aux Input", NULL, Format_Int8, "#0", "0", max_port, Setting_NonCore, &probe_protect_settings.protect_port, NULL, NULL },
-    { PROBE_PLUGIN_PORT_SETTING2, Group_Probing, "Tool Probe Aux Input", NULL, Format_Int8, "#0", "0", max_aux_port, Setting_NonCore, &probe_protect_settings.tool_port, NULL, NULL },
-    { PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, Group_Probing, "Probe Protection Flags", NULL, Format_Bitfield, "Invert Tool Probe, External Connected Pin, Invert External Connected Pin, Alternate Tool Probe Pin, Invert Tool Probe Pin, Enable Motion Protection, T99 Probe Connected", NULL, NULL, Setting_NonCore, &probe_protect_settings.flags, NULL, NULL },   
+    { PROBE_PLUGIN_PORT_SETTING1, Group_Probing, "Probe Connected Aux Input", NULL, Format_Int8, "#0", "0", max_port, Setting_NonCore, &probe_protect_settings.protect_port, NULL, is_connect_port_available },
+    { PROBE_PLUGIN_PORT_SETTING2, Group_Probing, "Tool Probe Aux Input", NULL, Format_Int8, "#0", "0", max_aux_port, Setting_NonCore, &probe_protect_settings.tool_port, NULL, is_tool_port_available },
+    { PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, Group_Probing, "Probe Protection Flags", NULL, Format_Bitfield, protection_flags_format, NULL, NULL, Setting_NonCore, &probe_protect_settings.flags, NULL, NULL },
 };
 
 #ifndef NO_SETTINGS_DESCRIPTIONS
@@ -540,6 +567,14 @@ static void plugin_settings_load (void)
 {
     if(hal.nvs.memcpy_from_nvs((uint8_t *)&probe_protect_settings, nvs_address, sizeof(probe_protect_settings_t), true) != NVS_TransferResult_OK)
         plugin_settings_restore();
+
+    // Features provided by the core or the driver/board code are disabled, a stale stored value must not enable them.
+    if(core_caps.toolsetter)
+        probe_protect_settings.flags.invert = probe_protect_settings.flags.tool_pin = probe_protect_settings.flags.tool_pin_inv = Off;
+    if(core_caps.protection)
+        probe_protect_settings.flags.motion_protect = Off;
+    if(core_caps.disconnect)
+        probe_protect_settings.flags.ext_pin = probe_protect_settings.flags.ext_pin_inv = Off;
 
     // Sanity check
     if(probe_protect_settings.protect_port >= n_ports)
@@ -600,9 +635,30 @@ static void hook_probe_toolsetter (void *data)
     grbl.on_probe_toolsetter = probe_fixture;
 }
 
+// Flag the elements of the protection flags setting that the core or the driver/board code provide as N/A.
+static void hide_core_features (void)
+{
+    probe_protect_flags_t available = { .value = 0x7F };
+
+    if(core_caps.toolsetter)
+        available.invert = available.tool_pin = available.tool_pin_inv = Off;
+    if(core_caps.protection)
+        available.motion_protect = Off;
+    if(core_caps.disconnect)
+        available.ext_pin = available.ext_pin_inv = Off;
+
+    if(available.value != 0x7F)
+        setting_remove_elements(PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, available.value, false);
+}
+
 void probe_protect_init (void)
 {
     bool ok = (n_ports = ioports_available(Port_Digital, Port_Input));
+
+    // The core probe handlers are installed by probe_add() before the plugins are initialized.
+    core_caps.toolsetter = hal.driver_cap.toolsetter && hal.probe.select != NULL;
+    core_caps.protection = hal.probe.get_caps != NULL && hal.probe.get_caps(Probe_Default).watchable;
+    core_caps.disconnect = hal.signals_cap.probe_disconnected;
     probe_connected.value = 0;
 
     //Register function pointers
@@ -657,6 +713,7 @@ void probe_protect_init (void)
         grbl.on_report_options = report_options;
 
         settings_register(&setting_details);
+        hide_core_features();
 
         // Used for setting value validation
         strcpy(max_port, uitoa(n_ports - 1));
