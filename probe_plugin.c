@@ -57,6 +57,23 @@ static uint8_t n_ports;
 static char max_port[4];
 static char max_aux_port[4];
 
+// Plugin features that the core or the driver/board code already provide are hidden and disabled.
+typedef union {
+    uint8_t value;
+    struct {
+        uint8_t
+        toolsetter  :1, // Core toolsetter probe with its own invert and pull-up settings ($6, $19), selected by $65 bit 3 or G38 P1.
+        protection  :1, // Core probe protection ($65 bit 5).
+        disconnect  :1, // Core probe disconnect input.
+        reserved    :5;
+    };
+} core_probe_caps_t;
+
+static core_probe_caps_t core_caps = {0};
+
+// Bitfield format string, has to reside in RAM so that unavailable elements can be flagged N/A.
+static char protection_flags_format[] = "Invert Tool Probe,External Connected Pin,Invert External Connected Pin,Alternate Tool Probe Pin,Invert Tool Probe Pin,Enable Motion Protection,T99 Probe Connected";
+
 typedef union {
     uint8_t value;
     struct {
@@ -124,6 +141,51 @@ static probe_get_state_ptr probe_get_state = NULL;
 static probe_configure_ptr on_probe_configure = NULL;
 
 static void set_connected_status(void *data);
+
+// With core probe protection enabled ($65 bit 5) the plugin's connected sources (T99, M401/M402,
+// external connected pin) gate it by driving the core's connected state of the default probe:
+// core protection is armed only while the probe is connected. The core also refuses a probing
+// move while the probe is not connected, so with protection enabled probing requires T99, M401
+// or the external pin. With protection disabled the core's state is left alone, after restoring
+// it if the plugin had cleared it. Not used when the driver has a probe disconnect input, the input
+// is then in charge. The toolsetter is a separate probe and is not affected.
+static bool core_disconnected = false; // Default probe flagged disconnected by the plugin.
+
+static void sync_core_connected (void)
+{
+    bool gate = core_caps.protection && !core_caps.disconnect && settings.probe.enable_protection;
+
+    if(!(gate || core_disconnected) || hal.probe.connected_toggle == NULL || hal.probe.get_state == NULL)
+        return;
+
+    bool connected = !gate || probe_connected.value != 0;
+    probe_state_t state = hal.probe.get_state();
+
+    if(state.probe_id != Probe_Default) // Toolsetter selected, synced on probe completed.
+        return;
+
+    if(!!state.connected != connected) {
+        hal.probe.connected_toggle(); // Refused by the core during a probing cycle.
+        state = hal.probe.get_state();
+    }
+
+    core_disconnected = !state.connected;
+}
+
+static void sync_core_connected_task (void *data)
+{
+    sync_core_connected();
+}
+
+static on_settings_changed_ptr on_settings_changed = NULL;
+
+static void onSettingsChanged (settings_t *settings, settings_changed_flags_t changed)
+{
+    if(on_settings_changed)
+        on_settings_changed(settings, changed);
+
+    sync_core_connected(); // $65 bit 5 may have changed.
+}
 
 //returns true if probe is connected and sets core variable.
 static void check_connected_pin (void)
@@ -267,6 +329,7 @@ static bool probe_start (axes_signals_t axes, float *target, plan_line_data_t *p
 static void probe_completed (void){
     //re-activate protection.
     protection_on();
+    sync_core_connected(); // The toolsetter may have been selected when the connected state changed.
 
     if(on_probe_completed)
         on_probe_completed();
@@ -367,6 +430,8 @@ static void set_connected_status(void *data){
     }
 
     previous_flags = probe_connected.value;   
+
+    sync_core_connected();
 }
 
 static void onSpindleSetState (spindle_ptrs_t *spindle, spindle_state_t state, float rpm)
@@ -457,9 +522,13 @@ static void probe_reset (void)
     hal.limits.enable(settings.limits.flags.hard_enabled, (axes_signals_t)nvs_hardlimits);  //restore hard limit settings.
     //probe_connected.value = 0;  //seems like it is best for this to survive reset.
     //task_add_immediate(set_connected_status, NULL);
-    probe_state_t probe = hal.probe.get_state();
-    if (!probe.connected)
-        grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);      
+    if(core_caps.protection)
+        task_add_immediate(sync_core_connected_task, NULL);
+    else {
+        probe_state_t probe = hal.probe.get_state();
+        if (!probe.connected)
+            grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);
+    }
     driver_reset();
 }
 
@@ -483,10 +552,20 @@ static const setting_group_detail_t user_groups [] = {
     { Group_Root, Group_Probing, "Probe Protection"}
 };
 
+static bool is_connect_port_available (const setting_detail_t *setting, uint_fast16_t offset)
+{
+    return !core_caps.disconnect;
+}
+
+static bool is_tool_port_available (const setting_detail_t *setting, uint_fast16_t offset)
+{
+    return !core_caps.toolsetter;
+}
+
 static const setting_detail_t user_settings[] = {
-    { PROBE_PLUGIN_PORT_SETTING1, Group_Probing, "Probe Connected Aux Input", NULL, Format_Int8, "#0", "0", max_port, Setting_NonCore, &probe_protect_settings.protect_port, NULL, NULL },
-    { PROBE_PLUGIN_PORT_SETTING2, Group_Probing, "Tool Probe Aux Input", NULL, Format_Int8, "#0", "0", max_aux_port, Setting_NonCore, &probe_protect_settings.tool_port, NULL, NULL },
-    { PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, Group_Probing, "Probe Protection Flags", NULL, Format_Bitfield, "Invert Tool Probe, External Connected Pin, Invert External Connected Pin, Alternate Tool Probe Pin, Invert Tool Probe Pin, Enable Motion Protection, T99 Probe Connected", NULL, NULL, Setting_NonCore, &probe_protect_settings.flags, NULL, NULL },   
+    { PROBE_PLUGIN_PORT_SETTING1, Group_Probing, "Probe Connected Aux Input", NULL, Format_Int8, "#0", "0", max_port, Setting_NonCore, &probe_protect_settings.protect_port, NULL, is_connect_port_available },
+    { PROBE_PLUGIN_PORT_SETTING2, Group_Probing, "Tool Probe Aux Input", NULL, Format_Int8, "#0", "0", max_aux_port, Setting_NonCore, &probe_protect_settings.tool_port, NULL, is_tool_port_available },
+    { PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, Group_Probing, "Probe Protection Flags", NULL, Format_Bitfield, protection_flags_format, NULL, NULL, Setting_NonCore, &probe_protect_settings.flags, NULL, NULL },
 };
 
 #ifndef NO_SETTINGS_DESCRIPTIONS
@@ -540,6 +619,14 @@ static void plugin_settings_load (void)
 {
     if(hal.nvs.memcpy_from_nvs((uint8_t *)&probe_protect_settings, nvs_address, sizeof(probe_protect_settings_t), true) != NVS_TransferResult_OK)
         plugin_settings_restore();
+
+    // Features provided by the core or the driver/board code are disabled, a stale stored value must not enable them.
+    if(core_caps.toolsetter)
+        probe_protect_settings.flags.invert = probe_protect_settings.flags.tool_pin = probe_protect_settings.flags.tool_pin_inv = Off;
+    if(core_caps.protection)
+        probe_protect_settings.flags.motion_protect = Off;
+    if(core_caps.disconnect)
+        probe_protect_settings.flags.ext_pin = probe_protect_settings.flags.ext_pin_inv = Off;
 
     // Sanity check
     if(probe_protect_settings.protect_port >= n_ports)
@@ -600,9 +687,40 @@ static void hook_probe_toolsetter (void *data)
     grbl.on_probe_toolsetter = probe_fixture;
 }
 
+// Flag the elements of the protection flags setting that the core or the driver/board code provide as N/A.
+static void hide_core_features (void)
+{
+    probe_protect_flags_t available = { .value = 0x7F };
+
+    if(core_caps.toolsetter)
+        available.invert = available.tool_pin = available.tool_pin_inv = Off;
+    if(core_caps.protection)
+        available.motion_protect = Off;
+    if(core_caps.disconnect)
+        available.ext_pin = available.ext_pin_inv = Off;
+
+    if(available.value != 0x7F)
+        setting_remove_elements(PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, available.value, false);
+}
+
+// grbl.on_tool_selected is not called for the tool restored by the core on a cold start (persistent tool),
+// so T99 is checked here. Startup tasks run after the parser state is initialized.
+static void init_connected_task (void *data)
+{
+    current_tool = gc_state.tool;
+    probe_connected.t99 = probe_protect_settings.flags.t99_protect && gc_state.tool && gc_state.tool->tool_id == 99;
+
+    set_connected_status(NULL); // Spindle lockout, protection and core connected state.
+}
+
 void probe_protect_init (void)
 {
     bool ok = (n_ports = ioports_available(Port_Digital, Port_Input));
+
+    // The core probe handlers are installed by probe_add() before the plugins are initialized.
+    core_caps.toolsetter = hal.driver_cap.toolsetter && hal.probe.select != NULL;
+    core_caps.protection = hal.probe.get_caps != NULL && hal.probe.get_caps(Probe_Default).watchable;
+    core_caps.disconnect = hal.signals_cap.probe_disconnected;
     probe_connected.value = 0;
 
     //Register function pointers
@@ -657,16 +775,24 @@ void probe_protect_init (void)
         grbl.on_report_options = report_options;
 
         settings_register(&setting_details);
+        hide_core_features();
 
         // Used for setting value validation
         strcpy(max_port, uitoa(n_ports - 1));
         strcpy(max_aux_port, uitoa(Input_AuxMax - Input_Aux0));
     }
 
-    //need to add some init code to check the pin states (if enabled) and set the connected flag on or off.
-    probe_state_t probe = hal.probe.get_state();
-    if (!probe.connected)
-        grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);  
+    on_settings_changed = grbl.on_settings_changed;
+    grbl.on_settings_changed = onSettingsChanged;
+
+    if(!core_caps.protection) {
+        probe_state_t probe = hal.probe.get_state();
+        if (!probe.connected)
+            grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);
+    }
+
+    // Set the connected state from the tool restored at boot (persistent tool) and the external pin.
+    task_run_on_startup(init_connected_task, NULL);
 
     if(!ok)
         task_add_immediate(warning_msg, NULL);
