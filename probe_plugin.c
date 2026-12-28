@@ -591,6 +591,15 @@ static setting_details_t setting_details = {
     .restore = plugin_settings_restore
 };
 
+// The core installs its own grbl.on_probe_toolsetter handler (toolsetter auto select, $ setting)
+// only if no driver or plugin has claimed the event, and it does so after the plugins are initialized.
+// Hooking from a startup task lets the core install its handler first so that it is kept in the chain.
+static void hook_probe_toolsetter (void *data)
+{
+    on_probe_fixture = grbl.on_probe_toolsetter;
+    grbl.on_probe_toolsetter = probe_fixture;
+}
+
 void probe_protect_init (void)
 {
     bool ok = (n_ports = ioports_available(Port_Digital, Port_Input));
@@ -600,8 +609,8 @@ void probe_protect_init (void)
     on_tool_changed = grbl.on_tool_changed;
     grbl.on_tool_changed = tool_changed;
 
-    on_probe_fixture = grbl.on_probe_toolsetter;
-    grbl.on_probe_toolsetter = probe_fixture;
+    // grbl.on_probe_toolsetter is hooked from a startup task, see hook_probe_toolsetter().
+    task_run_on_startup(hook_probe_toolsetter, NULL);
 
     on_probe_completed = grbl.on_probe_completed;
     grbl.on_probe_completed = probe_completed;
