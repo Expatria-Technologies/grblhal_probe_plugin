@@ -142,6 +142,28 @@ static probe_configure_ptr on_probe_configure = NULL;
 
 static void set_connected_status(void *data);
 
+// With core probe protection ($65 bit 5) in use the plugin's connected sources (T99, M401/M402,
+// external connected pin) gate it: core protection is armed only while the core considers the
+// default probe connected, so that state is made to follow the plugin's connected flags.
+// The core refuses a probing move when the probe is not connected, so it is flagged connected
+// for the duration of each probing cycle. Only the default probe is changed, the toolsetter
+// is fixed and always connected.
+static void sync_core_connected (bool connected)
+{
+    if(core_caps.protection && hal.probe.connected_toggle && hal.probe.get_state) {
+
+        probe_state_t state = hal.probe.get_state();
+
+        if(state.probe_id == Probe_Default && !!state.connected != connected)
+            hal.probe.connected_toggle();
+    }
+}
+
+static void sync_core_connected_task (void *data)
+{
+    sync_core_connected(probe_connected.value != 0);
+}
+
 //returns true if probe is connected and sets core variable.
 static void check_connected_pin (void)
 {
@@ -274,6 +296,7 @@ static bool probe_start (axes_signals_t axes, float *target, plan_line_data_t *p
     //if probe connected, de-activate protection at the start of a probing move machine will stop on activation
     bool status = true;
     protection_off();
+    sync_core_connected(true); // Allow the probing move.
 
     if(on_probe_start)
         status = on_probe_start(axes, target, pl_data);
@@ -284,6 +307,7 @@ static bool probe_start (axes_signals_t axes, float *target, plan_line_data_t *p
 static void probe_completed (void){
     //re-activate protection.
     protection_on();
+    sync_core_connected(probe_connected.value != 0);
 
     if(on_probe_completed)
         on_probe_completed();
@@ -384,6 +408,8 @@ static void set_connected_status(void *data){
     }
 
     previous_flags = probe_connected.value;   
+
+    sync_core_connected(probe_connected.value != 0);
 }
 
 static void onSpindleSetState (spindle_ptrs_t *spindle, spindle_state_t state, float rpm)
@@ -474,9 +500,13 @@ static void probe_reset (void)
     hal.limits.enable(settings.limits.flags.hard_enabled, (axes_signals_t)nvs_hardlimits);  //restore hard limit settings.
     //probe_connected.value = 0;  //seems like it is best for this to survive reset.
     //task_add_immediate(set_connected_status, NULL);
-    probe_state_t probe = hal.probe.get_state();
-    if (!probe.connected)
-        grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);      
+    if(core_caps.protection)
+        task_add_immediate(sync_core_connected_task, NULL); // A probing cycle may have been aborted while flagged connected.
+    else {
+        probe_state_t probe = hal.probe.get_state();
+        if (!probe.connected)
+            grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);
+    }
     driver_reset();
 }
 
@@ -721,9 +751,13 @@ void probe_protect_init (void)
     }
 
     //need to add some init code to check the pin states (if enabled) and set the connected flag on or off.
-    probe_state_t probe = hal.probe.get_state();
-    if (!probe.connected)
-        grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);  
+    if(core_caps.protection)
+        task_run_on_startup(sync_core_connected_task, NULL);
+    else {
+        probe_state_t probe = hal.probe.get_state();
+        if (!probe.connected)
+            grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);
+    }
 
     if(!ok)
         task_add_immediate(warning_msg, NULL);

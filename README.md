@@ -40,7 +40,7 @@ Options that duplicate functionality already provided by the grblHAL core or the
 
 T99 probe connected, M401/M402 and the spindle lockout while the probe is connected are not provided by the core and are always available.
 
-Note that core probe protection is armed while the core considers the probe connected (toggled with the probe connected realtime command or the probe disconnect input), not by T99 or M401/M402.
+When core probe protection is used, the plugin's connected sources (T99, M401/M402 and the external connected pin) gate it, as they gated the plugin's own motion protection: the core's probe connected state for the default probe is set to follow them. A probing move is always allowed, the probe is flagged connected for the duration of the cycle and restored afterwards (and on reset, should a cycle be aborted). The toolsetter is not affected. Enable core protection with `$65` bit 5.
 
 ## Toolsetter AUX input setting
 
