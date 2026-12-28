@@ -647,9 +647,6 @@ void probe_protect_init (void)
             if(hal.port.set_pin_description)
                 hal.port.set_pin_description(Port_Digital, Port_Input, probe_connect_port, "Probe detect implicit");
 
-            driver_reset = hal.driver_reset;
-            hal.driver_reset = probe_reset;
-
             on_report_options = grbl.on_report_options;
             grbl.on_report_options = report_options;
         }
