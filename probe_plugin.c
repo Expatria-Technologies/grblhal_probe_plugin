@@ -142,26 +142,49 @@ static probe_configure_ptr on_probe_configure = NULL;
 
 static void set_connected_status(void *data);
 
-// With core probe protection ($65 bit 5) in use the plugin's connected sources (T99, M401/M402,
-// external connected pin) gate it: core protection is armed only while the core considers the
-// default probe connected, so that state is made to follow the plugin's connected flags.
-// The core refuses a probing move when the probe is not connected, so it is flagged connected
-// for the duration of each probing cycle. Only the default probe is changed, the toolsetter
-// is fixed and always connected.
-static void sync_core_connected (bool connected)
+// With core probe protection enabled ($65 bit 5) the plugin's connected sources (T99, M401/M402,
+// external connected pin) gate it by driving the core's connected state of the default probe:
+// core protection is armed only while the probe is connected. The core also refuses a probing
+// move while the probe is not connected, so with protection enabled probing requires T99, M401
+// or the external pin. With protection disabled the core's state is left alone, after restoring
+// it if the plugin had cleared it. Not used when the driver has a probe disconnect input, the input
+// is then in charge. The toolsetter is a separate probe and is not affected.
+static bool core_disconnected = false; // Default probe flagged disconnected by the plugin.
+
+static void sync_core_connected (void)
 {
-    if(core_caps.protection && hal.probe.connected_toggle && hal.probe.get_state) {
+    bool gate = core_caps.protection && !core_caps.disconnect && settings.probe.enable_protection;
 
-        probe_state_t state = hal.probe.get_state();
+    if(!(gate || core_disconnected) || hal.probe.connected_toggle == NULL || hal.probe.get_state == NULL)
+        return;
 
-        if(state.probe_id == Probe_Default && !!state.connected != connected)
-            hal.probe.connected_toggle();
+    bool connected = !gate || probe_connected.value != 0;
+    probe_state_t state = hal.probe.get_state();
+
+    if(state.probe_id != Probe_Default) // Toolsetter selected, synced on probe completed.
+        return;
+
+    if(!!state.connected != connected) {
+        hal.probe.connected_toggle(); // Refused by the core during a probing cycle.
+        state = hal.probe.get_state();
     }
+
+    core_disconnected = !state.connected;
 }
 
 static void sync_core_connected_task (void *data)
 {
-    sync_core_connected(probe_connected.value != 0);
+    sync_core_connected();
+}
+
+static on_settings_changed_ptr on_settings_changed = NULL;
+
+static void onSettingsChanged (settings_t *settings, settings_changed_flags_t changed)
+{
+    if(on_settings_changed)
+        on_settings_changed(settings, changed);
+
+    sync_core_connected(); // $65 bit 5 may have changed.
 }
 
 //returns true if probe is connected and sets core variable.
@@ -296,7 +319,6 @@ static bool probe_start (axes_signals_t axes, float *target, plan_line_data_t *p
     //if probe connected, de-activate protection at the start of a probing move machine will stop on activation
     bool status = true;
     protection_off();
-    sync_core_connected(true); // Allow the probing move.
 
     if(on_probe_start)
         status = on_probe_start(axes, target, pl_data);
@@ -307,7 +329,7 @@ static bool probe_start (axes_signals_t axes, float *target, plan_line_data_t *p
 static void probe_completed (void){
     //re-activate protection.
     protection_on();
-    sync_core_connected(probe_connected.value != 0);
+    sync_core_connected(); // The toolsetter may have been selected when the connected state changed.
 
     if(on_probe_completed)
         on_probe_completed();
@@ -409,7 +431,7 @@ static void set_connected_status(void *data){
 
     previous_flags = probe_connected.value;   
 
-    sync_core_connected(probe_connected.value != 0);
+    sync_core_connected();
 }
 
 static void onSpindleSetState (spindle_ptrs_t *spindle, spindle_state_t state, float rpm)
@@ -501,7 +523,7 @@ static void probe_reset (void)
     //probe_connected.value = 0;  //seems like it is best for this to survive reset.
     //task_add_immediate(set_connected_status, NULL);
     if(core_caps.protection)
-        task_add_immediate(sync_core_connected_task, NULL); // A probing cycle may have been aborted while flagged connected.
+        task_add_immediate(sync_core_connected_task, NULL);
     else {
         probe_state_t probe = hal.probe.get_state();
         if (!probe.connected)
@@ -681,6 +703,16 @@ static void hide_core_features (void)
         setting_remove_elements(PROBE_PLUGIN_FIXTURE_INVERT_LIMIT_SETTING, available.value, false);
 }
 
+// grbl.on_tool_selected is not called for the tool restored by the core on a cold start (persistent tool),
+// so T99 is checked here. Startup tasks run after the parser state is initialized.
+static void init_connected_task (void *data)
+{
+    current_tool = gc_state.tool;
+    probe_connected.t99 = probe_protect_settings.flags.t99_protect && gc_state.tool && gc_state.tool->tool_id == 99;
+
+    set_connected_status(NULL); // Spindle lockout, protection and core connected state.
+}
+
 void probe_protect_init (void)
 {
     bool ok = (n_ports = ioports_available(Port_Digital, Port_Input));
@@ -750,14 +782,17 @@ void probe_protect_init (void)
         strcpy(max_aux_port, uitoa(Input_AuxMax - Input_Aux0));
     }
 
-    //need to add some init code to check the pin states (if enabled) and set the connected flag on or off.
-    if(core_caps.protection)
-        task_run_on_startup(sync_core_connected_task, NULL);
-    else {
+    on_settings_changed = grbl.on_settings_changed;
+    grbl.on_settings_changed = onSettingsChanged;
+
+    if(!core_caps.protection) {
         probe_state_t probe = hal.probe.get_state();
         if (!probe.connected)
             grbl.enqueue_realtime_command(CMD_PROBE_CONNECTED_TOGGLE);
     }
+
+    // Set the connected state from the tool restored at boot (persistent tool) and the external pin.
+    task_run_on_startup(init_connected_task, NULL);
 
     if(!ok)
         task_add_immediate(warning_msg, NULL);
