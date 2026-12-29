@@ -194,7 +194,7 @@ static void check_connected_pin (void)
 
     if(probe_protect_settings.flags.ext_pin){
         //hal.delay_ms(RELAY_DEBOUNCE, NULL); // Delay a bit to let any contact bounce settle.
-        val = hal.port.wait_on_input(Port_Digital, probe_connect_port, WaitMode_Immediate, 0.0f);//read the IO pin        
+        val = ioport_wait_on_input(Port_Digital, probe_connect_port, WaitMode_Immediate, 0.0f);//read the IO pin        
         if(val == 1)
             probe_connected.ext_pin = true;
         else
@@ -247,7 +247,7 @@ static probe_state_t probeGetState (void)
         return state; // Fail closed: an unclaimed toolsetter is disconnected.
 
     state.connected = On; //tool setter is fixed and always connected.
-    triggered = hal.port.wait_on_input(Port_Digital, tool_probe_port, WaitMode_Immediate, 0.0f);
+    triggered = ioport_wait_on_input(Port_Digital, tool_probe_port, WaitMode_Immediate, 0.0f);
 
     if(triggered < 0) {
         state.connected = Off;
@@ -600,8 +600,8 @@ static void plugin_settings_save (void)
 // Default is highest numbered free port.
 static void plugin_settings_restore (void)
 {
-    probe_protect_settings.protect_port = hal.port.num_digital_out ? hal.port.num_digital_out - 1 : 0;
-    probe_protect_settings.tool_port = hal.port.num_digital_out ? hal.port.num_digital_out - 1 : 0;
+    probe_protect_settings.protect_port = ioports_unclaimed(Port_Digital, Port_Input) ? ioports_unclaimed(Port_Digital, Port_Input) - 1 : 0;
+    probe_protect_settings.tool_port = ioports_unclaimed(Port_Digital, Port_Input) ? ioports_unclaimed(Port_Digital, Port_Input) - 1 : 0;
     probe_protect_settings.flags.value = 0;
     probe_protect_settings.flags.t99_protect = 1;
 
@@ -650,7 +650,7 @@ static void plugin_settings_load (void)
             task_add_immediate(warning_no_port, NULL);    
 
         //Try to register the interrupt handler.
-        if(!(hal.port.register_interrupt_handler(probe_connect_port, IRQ_Mode_Change, set_connected)))
+        if(!(ioport_enable_irq(probe_connect_port, IRQ_Mode_Change, set_connected)))
             task_add_immediate(warning_no_port, NULL);
     }
 
@@ -754,16 +754,15 @@ void probe_protect_init (void)
     grbl.user_mcode.execute = mcode_execute;   
     memcpy(&user_mcode, &grbl.user_mcode, sizeof(user_mcode_ptrs_t)); 
 
-    if(!ioport_can_claim_explicit()) {
+    if(!ioports_can_do().claim_explicit) {
 
         // Driver does not support explicit pin claiming, claim the highest numbered port instead.
 
-        if((ok = hal.port.num_digital_in > 0)) {
+        if((ok = ioports_unclaimed(Port_Digital, Port_Input) > 0)) {
 
-            probe_connect_port = hal.port.num_digital_in - 1; //M62 can still be used.
+            probe_connect_port = ioports_unclaimed(Port_Digital, Port_Input) - 1; //M62 can still be used.
 
-            if(hal.port.set_pin_description)
-                hal.port.set_pin_description(Port_Digital, Port_Input, probe_connect_port, "Probe detect implicit");
+            ioport_set_description(Port_Digital, Port_Input, probe_connect_port, "Probe detect implicit");
 
             on_report_options = grbl.on_report_options;
             grbl.on_report_options = report_options;
