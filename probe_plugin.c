@@ -118,6 +118,7 @@ static probe_state_t prev_probe;
 
 static uint8_t probe_connect_port;
 static uint8_t tool_probe_port;
+static bool probe_connect_claimed;
 static bool tool_probe_claimed;
 static bool nvs_invert_probe_pin, protection_enabled = false;
 static uint8_t nvs_hardlimits;
@@ -192,7 +193,9 @@ static void check_connected_pin (void)
 {
     uint8_t val;
 
-    if(probe_protect_settings.flags.ext_pin){
+    if(!probe_connect_claimed)
+        probe_connected.ext_pin = false; // No port, never connected.
+    else if(probe_protect_settings.flags.ext_pin){
         //hal.delay_ms(RELAY_DEBOUNCE, NULL); // Delay a bit to let any contact bounce settle.
         val = ioport_wait_on_input(Port_Digital, probe_connect_port, WaitMode_Immediate, 0.0f);//read the IO pin        
         if(val == 1)
@@ -632,7 +635,7 @@ static void plugin_settings_load (void)
     if(probe_protect_settings.protect_port >= n_ports)
         probe_protect_settings.protect_port = n_ports - 1;
 
-    tool_probe_claimed = false;
+    probe_connect_claimed = tool_probe_claimed = false;
     if(probe_protect_settings.tool_port > (Input_AuxMax - Input_Aux0))
         tool_probe_port = IOPORT_UNASSIGNED;
     else
@@ -643,12 +646,10 @@ static void plugin_settings_load (void)
     nvs_invert_probe_pin = settings.probe.invert_probe_pin;
 
     if(probe_protect_settings.flags.ext_pin){
-        if(ioport_claim(Port_Digital, Port_Input, &probe_connect_port, "Probe Connected")) {
-        } else
-            task_add_immediate(warning_no_port, NULL);    
+        probe_connect_claimed = ioport_claim(Port_Digital, Port_Input, &probe_connect_port, "Probe Connected") != NULL;
 
         //Try to register the interrupt handler.
-        if(!(ioport_enable_irq(probe_connect_port, IRQ_Mode_Change, set_connected)))
+        if(!(probe_connect_claimed && ioport_enable_irq(probe_connect_port, IRQ_Mode_Change, set_connected)))
             task_add_immediate(warning_no_port, NULL);
     }
 
