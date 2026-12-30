@@ -642,8 +642,6 @@ static void plugin_settings_load (void)
     nvs_hardlimits = settings.limits.flags.hard_enabled;
     nvs_invert_probe_pin = settings.probe.invert_probe_pin;
 
-    memcpy(&user_mcode, &grbl.user_mcode, sizeof(user_mcode_ptrs_t));
-
     if(probe_protect_settings.flags.ext_pin){
         if(ioport_claim(Port_Digital, Port_Input, &probe_connect_port, "Probe Connected")) {
         } else
@@ -748,11 +746,10 @@ void probe_protect_init (void)
     on_probe_configure = hal.probe.configure;
     hal.probe.configure = probeConfigure;
 
-    //note that these do not chain.
+    memcpy(&user_mcode, &grbl.user_mcode, sizeof(user_mcode_ptrs_t));
     grbl.user_mcode.check = mcode_check;
     grbl.user_mcode.validate = mcode_validate;
-    grbl.user_mcode.execute = mcode_execute;   
-    memcpy(&user_mcode, &grbl.user_mcode, sizeof(user_mcode_ptrs_t)); 
+    grbl.user_mcode.execute = mcode_execute;
 
     if(!ioports_can_do().claim_explicit) {
 
